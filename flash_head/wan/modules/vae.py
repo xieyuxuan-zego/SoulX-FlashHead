@@ -34,6 +34,28 @@ class CausalConv3d(nn.Conv3d):
         self.fp16_accum = False
 
     def forward(self, x, cache_x=None):
+        # Fused cached fp16-accum path: avoid materialising cat(cache, x) + padding
+        # and perform bf16->fp16 conversion inside the Triton kernel.
+        if (self.fp16_accum and x.is_cuda and x.shape[0] == 1
+                and x.dtype in (torch.float16, torch.bfloat16)
+                and self.weight.dtype in (torch.float16, torch.bfloat16)
+                and not torch.is_grad_enabled()
+                and (cache_x is None or torch.is_tensor(cache_x))
+                and self._padding[4] == 2
+                and self.kernel_size == (3, 3, 3)
+                and self.padding == (0, 1, 1)
+                and self.stride == (1, 1, 1)):
+            from .conv_fp16 import conv3d_fp16_accum_cached
+            cache_t = 0 if cache_x is None else int(cache_x.shape[2])
+            if 0 <= cache_t <= 2:
+                pad_left = 2 - cache_t
+                xc = x if x.is_contiguous(memory_format=torch.channels_last_3d) else x.contiguous(memory_format=torch.channels_last_3d)
+                if cache_x is not None:
+                    if cache_x.device != x.device:
+                        cache_x = cache_x.to(x.device)
+                    cache_x = cache_x if cache_x.is_contiguous(memory_format=torch.channels_last_3d) else cache_x.contiguous(memory_format=torch.channels_last_3d)
+                return conv3d_fp16_accum_cached(xc, cache_x, self.weight, self.bias, pad_left)
+
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             cache_x = cache_x.to(x.device)
