@@ -20,7 +20,7 @@ from einops import rearrange
 
 from flash_head.src.modules.fused_rmsnorm_rope import rmsnorm_rope
 from flash_head.src.modules.flash_head_model import sinusoidal_embedding_1d, rope_cos_sin
-from flash_head.configs.inference_config import USE_LOSSY_ACCEL
+from flash_head.configs.inference_config import AUDIO_SDPA, USE_LOSSY_ACCEL
 
 try:
     from sageattention import sageattn as _sageattn
@@ -122,7 +122,12 @@ def functional_dit_block(
     cq_a = rearrange(cq, "b s (n d) -> b s n d", n=num_heads)
     ck_a = rearrange(ck, "b s (n d) -> b s n d", n=num_heads)
     cv_a = rearrange(cv, "b s (n d) -> b s n d", n=num_heads)
-    cattn = _sage_attn(cq_a, ck_a, cv_a)
+    if AUDIO_SDPA:
+        cattn = F.scaled_dot_product_attention(
+            cq_a.transpose(1, 2), ck_a.transpose(1, 2), cv_a.transpose(1, 2)
+        ).transpose(1, 2)
+    else:
+        cattn = _sage_attn(cq_a, ck_a, cv_a)
     cattn = rearrange(cattn, "b s n d -> b s (n d)", n=num_heads)
     cout = F.linear(cattn, cow, cob).flatten(0, 1).unsqueeze(0)
     x = x + cout

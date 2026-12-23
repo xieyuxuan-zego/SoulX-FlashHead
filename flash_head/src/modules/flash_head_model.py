@@ -7,7 +7,7 @@ from typing import Tuple, Optional
 from einops import rearrange
 from diffusers import ModelMixin
 from diffusers.configuration_utils import ConfigMixin, register_to_config
-from flash_head.configs.inference_config import USE_LOSSY_ACCEL
+from flash_head.configs.inference_config import AUDIO_SDPA, USE_LOSSY_ACCEL
 import torch.cuda.amp as amp
 import torch.distributed as dist
 def _usp_enabled():
@@ -264,7 +264,7 @@ class CrossAttention(nn.Module):
         q = self.norm_q(self.q(x))
         k = self.norm_k(self.k(ctx))
         v = self.v(ctx)
-        x = flash_attention(q, k, v, num_heads=self.num_heads)
+        x = flash_attention(q, k, v, num_heads=self.num_heads, compatibility_mode=AUDIO_SDPA)
         if self.has_image_input:
             k_img = self.norm_k_img(self.k_img(img))
             v_img = self.v_img(img)
