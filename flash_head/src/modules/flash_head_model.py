@@ -447,6 +447,9 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
                 use_gradient_checkpointing_offload: bool = False,
                 **kwargs,
                 ):
+        _dit_opt = getattr(self, "_dit_optimizer", None)
+        if _dit_opt is not None:
+            return _dit_opt.forward(self, x, timestep, context, y)
 
         if self.freqs.device != x.device:
             self.freqs = self.freqs.to(x.device)

@@ -124,6 +124,13 @@ class FlashHeadPipeline:
             from flash_head.fp8_gemm import enable_fp8_gemm
             enable_fp8_gemm(self.model)
 
+        self.dit_optimizer = None
+        if PRO_OPT and model_type == "pro" and not dist.is_initialized():
+            from flash_head.src.modules.dit_opt import maybe_enable_dit_optimizer
+            self.dit_optimizer = maybe_enable_dit_optimizer(self.model)
+        self.dit_events = os.environ.get("FLASHHEAD_DIT_EVENTS", "0") == "1"
+        self.last_stage_times = None
+
         self.config = self.model.config
 
         if use_usp:
@@ -243,11 +250,12 @@ class FlashHeadPipeline:
     @torch.no_grad()
     def generate(self, audio_embedding):
         # evaluation mode
+        use_events = bool(getattr(self, "dit_events", False))
+        pending_events = [] if use_events else None
         with torch.no_grad():
-
             # sample videos
             noise = torch.randn(
-                self.config.out_dim, 
+                self.config.out_dim,
                 (self.frame_num - 1) // self.config.vae_stride[0] + 1,
                 self.lat_h,
                 self.lat_w,
@@ -256,8 +264,13 @@ class FlashHeadPipeline:
                 generator=self.generator)
 
             for i in range(len(self.timesteps)-1):
-                torch.cuda.synchronize()
-                start_time = time.time()
+                if use_events:
+                    _ev_s = torch.cuda.Event(enable_timing=True)
+                    _ev_e = torch.cuda.Event(enable_timing=True)
+                    _ev_s.record()
+                else:
+                    torch.cuda.synchronize()
+                    start_time = time.time()
 
                 noise[:, :self.latent_motion_frames.shape[1]] = self.latent_motion_frames
 
@@ -281,7 +294,7 @@ class FlashHeadPipeline:
                     dt = self.timesteps[i] - self.timesteps[i + 1]
                     dt = (dt / self.num_timesteps).to(self.param_dtype)
                     noise = noise - flow_pred * dt[:, None, None, None]
-                
+
                 else:
                     # update latent
                     t_i = (self.timesteps[i][:, None, None, None] / self.num_timesteps).to(self.param_dtype)
@@ -290,42 +303,112 @@ class FlashHeadPipeline:
 
                     noise = (1 - t_i_1) * x_0 + t_i_1 * torch.randn(x_0.size(), dtype=x_0.dtype, device=self.device, generator=self.generator)
 
-                torch.cuda.synchronize()
-                end_time = time.time()
-                if self.rank == 0:
-                    print(f'[generate] model denoise per step: {end_time - start_time}s')
+                if use_events:
+                    _ev_e.record()
+                    pending_events.append(("model denoise per step", _ev_s, _ev_e))
+                else:
+                    torch.cuda.synchronize()
+                    end_time = time.time()
+                    if self.rank == 0:
+                        print(f'[generate] model denoise per step: {end_time - start_time}s')
 
             noise[:, :self.latent_motion_frames.shape[1]] = self.latent_motion_frames
 
-            torch.cuda.synchronize()
-            start_decode_time = time.time()
+            if use_events:
+                _dec_s = torch.cuda.Event(enable_timing=True)
+                _dec_e = torch.cuda.Event(enable_timing=True)
+                _dec_s.record()
+            else:
+                torch.cuda.synchronize()
+                start_decode_time = time.time()
 
             videos = self.vae.decode(noise)
 
+            if use_events:
+                _dec_e.record()
+                pending_events.append(("decode video frames", _dec_s, _dec_e))
+            else:
+                torch.cuda.synchronize()
+                end_decode_time = time.time()
+                if self.rank == 0:
+                    print(f'[generate] decode video frames: {end_decode_time - start_decode_time}s')
+
+        if use_events:
+            _cc_s = torch.cuda.Event(enable_timing=True)
+            _cc_e = torch.cuda.Event(enable_timing=True)
+            _cc_s.record()
+        else:
             torch.cuda.synchronize()
-            end_decode_time = time.time()
-            if self.rank == 0:
-                print(f'[generate] decode video frames: {end_decode_time - start_decode_time}s')
-        
-        torch.cuda.synchronize()
-        start_color_correction_time = time.time()
+            start_color_correction_time = time.time()
+
         if self.color_correction_strength > 0.0:
             videos = match_and_blend_colors_torch(videos, self.original_color_reference, self.color_correction_strength)
 
         cond_frame = videos[:, :, -self.motion_frames_num:].to(self.device)
-        torch.cuda.synchronize()
-        end_color_correction_time = time.time()
-        if self.rank == 0:
-            print(f'[generate] color correction: {end_color_correction_time - start_color_correction_time}s')
 
-        torch.cuda.synchronize()
-        start_encode_time = time.time()
+        if use_events:
+            _cc_e.record()
+            pending_events.append(("color correction", _cc_s, _cc_e))
+        else:
+            torch.cuda.synchronize()
+            end_color_correction_time = time.time()
+            if self.rank == 0:
+                print(f'[generate] color correction: {end_color_correction_time - start_color_correction_time}s')
+
+        if use_events:
+            _enc_s = torch.cuda.Event(enable_timing=True)
+            _enc_e = torch.cuda.Event(enable_timing=True)
+            _enc_s.record()
+        else:
+            torch.cuda.synchronize()
+            start_encode_time = time.time()
+
         self.latent_motion_frames = self.vae.encode(cond_frame)
-        torch.cuda.synchronize()
-        end_encode_time = time.time()
-        if self.rank == 0:
-            print(f'[generate] encode motion frames: {end_encode_time - start_encode_time}s')
+
+        if use_events:
+            _enc_e.record()
+            pending_events.append(("encode motion frames", _enc_s, _enc_e))
+            self._pending_stage_events = pending_events
+        else:
+            torch.cuda.synchronize()
+            end_encode_time = time.time()
+            if self.rank == 0:
+                print(f'[generate] encode motion frames: {end_encode_time - start_encode_time}s')
 
         gen_video_samples = videos #[:, :, self.motion_frames_num:]
 
         return gen_video_samples[0].to(torch.float32)
+
+    def finalize_stage_timing(self):
+        """Compute CUDA event stage timings after the output copy has synchronized the stream."""
+        pending = getattr(self, "_pending_stage_events", None)
+        if not pending:
+            return None
+        self._pending_stage_events = None
+        steps = []
+        summary = {
+            "backend": "cuda_events",
+            "denoise_per_step_s": [],
+            "decode_s": None,
+            "color_correction_s": None,
+            "encode_motion_s": None,
+        }
+        lines = []
+        for name, ev_s, ev_e in pending:
+            dt = ev_s.elapsed_time(ev_e) / 1000.0
+            lines.append((name, dt))
+            if name == "model denoise per step":
+                summary["denoise_per_step_s"].append(dt)
+            elif name == "decode video frames":
+                summary["decode_s"] = dt
+            elif name == "color correction":
+                summary["color_correction_s"] = dt
+            elif name == "encode motion frames":
+                summary["encode_motion_s"] = dt
+        if self.rank == 0:
+            for name, dt in lines:
+                print(f'[generate] {name}: {dt}s')
+        summary["denoise_s"] = float(sum(steps) if steps else sum(summary["denoise_per_step_s"]))
+        summary["steps"] = len(summary["denoise_per_step_s"])
+        self.last_stage_times = summary
+        return summary
