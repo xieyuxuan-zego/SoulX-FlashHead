@@ -234,7 +234,7 @@ if __name__ == "__main__":
     if requests == 1:
         generate(args)
     else:
-        stem, suffix = os.path.splitext(args.save_file)
+        stem, suffix = os.path.splitext(args.save_file or "sample.mp4")
         pipeline = get_pipeline(1, args.ckpt_dir, args.model_type, args.wav2vec_dir)
         for index in range(requests):
             if index:

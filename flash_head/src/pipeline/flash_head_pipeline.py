@@ -189,6 +189,8 @@ class FlashHeadPipeline:
         # prepare timesteps
         if sampling_steps == 2:
             timesteps = [1000, 500]
+        elif sampling_steps == 3:
+            timesteps = list(np.linspace(self.num_timesteps, 0, 4, dtype=np.float32)[:-1])
         elif sampling_steps == 4:
             timesteps = [1000, 750, 500, 250]
         else:
