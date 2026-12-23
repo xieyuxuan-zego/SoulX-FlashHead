@@ -1,5 +1,7 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 
+import os
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -91,6 +93,27 @@ class RMS_norm(nn.Module):
             * self.gamma
             + self.bias
         )
+
+
+def _fused_norm_silu_enabled():
+    value = os.environ.get("FLASHHEAD_VAE_FUSED_NORM_SILU", "1")
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _try_fused_norm_silu(x, norm):
+    """Skip the RMSNorm+SiLU pair in one kernel when supported, else None."""
+    if not _fused_norm_silu_enabled():
+        return None
+    from .vae_triton_ops import rmsnorm_silu_or_none
+    return rmsnorm_silu_or_none(x, norm.gamma, norm.bias, norm.scale)
+
+
+def _is_norm_silu_pair(layers, index):
+    return (
+        index + 1 < len(layers)
+        and isinstance(layers[index], RMS_norm)
+        and isinstance(layers[index + 1], nn.SiLU)
+    )
 
 
 class Upsample(nn.Upsample):
@@ -264,7 +287,16 @@ class ResidualBlock(nn.Module):
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.shortcut(x)
-        for layer in self.residual:
+        layers = self.residual
+        index = 0
+        while index < len(layers):
+            if _is_norm_silu_pair(layers, index):
+                fused = _try_fused_norm_silu(x, layers[index])
+                if fused is not None:
+                    x = fused
+                    index += 2
+                    continue
+            layer = layers[index]
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
                 cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -284,7 +316,47 @@ class ResidualBlock(nn.Module):
                 feat_idx[0] += 1
             else:
                 x = layer(x)
+            index += 1
+        # x is the fresh output of the final 3x3x3 conv; adding in place
+        # avoids an allocation/layout change while preserving caller inputs.
+        if (not torch.is_grad_enabled()
+                and x.data_ptr() != h.data_ptr()
+                and x.is_contiguous(memory_format=torch.channels_last_3d)):
+            return x.add_(h)
         return x + h
+
+
+def _forward_head_layers(layers, x, feat_cache=None, feat_idx=None):
+    index = 0
+    while index < len(layers):
+        if _is_norm_silu_pair(layers, index):
+            fused = _try_fused_norm_silu(x, layers[index])
+            if fused is not None:
+                x = fused
+                index += 2
+                continue
+        layer = layers[index]
+        if isinstance(layer, CausalConv3d) and feat_cache is not None:
+            idx = feat_idx[0]
+            cache_x = x[:, :, -CACHE_T:, :, :].clone()
+            if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
+                # cache last frame of last two chunk
+                cache_x = torch.cat(
+                    [
+                        feat_cache[idx][:, :, -1, :, :]
+                        .unsqueeze(2)
+                        .to(cache_x.device),
+                        cache_x,
+                    ],
+                    dim=2,
+                )
+            x = layer(x, feat_cache[idx])
+            feat_cache[idx] = cache_x
+            feat_idx[0] += 1
+        else:
+            x = layer(x)
+        index += 1
+    return x
 
 
 class AttentionBlock(nn.Module):
@@ -423,26 +495,7 @@ class Encoder3d(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if isinstance(layer, CausalConv3d) and feat_cache is not None:
-                idx = feat_idx[0]
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
-                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                    # cache last frame of last two chunk
-                    cache_x = torch.cat(
-                        [
-                            feat_cache[idx][:, :, -1, :, :]
-                            .unsqueeze(2)
-                            .to(cache_x.device),
-                            cache_x,
-                        ],
-                        dim=2,
-                    )
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
-            else:
-                x = layer(x)
+        x = _forward_head_layers(self.head, x, feat_cache, feat_idx)
         return x
 
 
@@ -541,26 +594,7 @@ class Decoder3d(nn.Module):
                 x = layer(x)
 
         ## head
-        for layer in self.head:
-            if isinstance(layer, CausalConv3d) and feat_cache is not None:
-                idx = feat_idx[0]
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
-                if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
-                    # cache last frame of last two chunk
-                    cache_x = torch.cat(
-                        [
-                            feat_cache[idx][:, :, -1, :, :]
-                            .unsqueeze(2)
-                            .to(cache_x.device),
-                            cache_x,
-                        ],
-                        dim=2,
-                    )
-                x = layer(x, feat_cache[idx])
-                feat_cache[idx] = cache_x
-                feat_idx[0] += 1
-            else:
-                x = layer(x)
+        x = _forward_head_layers(self.head, x, feat_cache, feat_idx)
         return x
 
 
