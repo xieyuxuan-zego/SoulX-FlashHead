@@ -143,21 +143,22 @@ def generate(args, world, folder):
             dist.barrier()
 
 
+def configure_env():
+    """Apply default Pro speeds for both single and dual GPU runs."""
+    os.environ["FLASHHEAD_PRO_OPT"] = "1"
+    os.environ.setdefault("FLASHHEAD_LOSSY_ACCEL", "1")
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+    os.environ.setdefault("FLASHHEAD_DIT_COMPILE_THREADS", "1")
+    os.environ.setdefault("FLASHHEAD_DIT_MODE", "compile_blocks")
+    os.environ.setdefault("FLASHHEAD_DIT_EVENTS", "1")
+
+
 def main():
     args = parse_args()
     world = int(os.environ.get("WORLD_SIZE", "1"))
     if world not in (1, 2):
         raise ValueError("Use one GPU or two local torchrun workers")
-    os.environ["FLASHHEAD_PRO_OPT"] = "1"
-    os.environ.setdefault("FLASHHEAD_LOSSY_ACCEL", "1")
-    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
-    os.environ.setdefault("FLASHHEAD_DIT_COMPILE_THREADS", "1")
-    if world == 1:
-        os.environ.setdefault("FLASHHEAD_DIT_MODE", "compile_blocks")
-        os.environ.setdefault("FLASHHEAD_DIT_EVENTS", "1")
-    else:
-        os.environ["FLASHHEAD_DIT_MODE"] = "off"
-        os.environ["FLASHHEAD_DIT_EVENTS"] = "0"
+    configure_env()
 
     import torch
     import torch.distributed as dist

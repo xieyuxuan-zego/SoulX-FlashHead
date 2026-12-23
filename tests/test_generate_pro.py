@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from generate_pro import audio_windows, parse_args, prepare_image
+from generate_pro import audio_windows, configure_env, parse_args, prepare_image
 
 
 class ProTests(unittest.TestCase):
@@ -26,6 +27,28 @@ class ProTests(unittest.TestCase):
             self.assertIsNone(restore)
             expected = np.pad(image, ((0, 0), (8, 8), (0, 0)), mode="edge")
             np.testing.assert_array_equal(cv2.imread(path), expected)
+
+    def test_configure_env_defaults_dual_and_respects_override(self):
+        keys = ["FLASHHEAD_DIT_MODE", "FLASHHEAD_DIT_EVENTS",
+                "FLASHHEAD_DIT_COMPILE_THREADS", "FLASHHEAD_LOSSY_ACCEL"]
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            configure_env()
+            self.assertEqual(os.environ["FLASHHEAD_DIT_MODE"], "compile_blocks")
+            self.assertEqual(os.environ["FLASHHEAD_DIT_EVENTS"], "1")
+            os.environ["FLASHHEAD_DIT_MODE"] = "off"
+            os.environ["FLASHHEAD_DIT_EVENTS"] = "0"
+            configure_env()
+            self.assertEqual(os.environ["FLASHHEAD_DIT_MODE"], "off")
+            self.assertEqual(os.environ["FLASHHEAD_DIT_EVENTS"], "0")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

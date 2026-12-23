@@ -135,6 +135,127 @@ def rope_cos_sin(freqs, grid_sizes):
                         dim=-1).reshape(f * h * w, 1, -1)
     return freqs_i.real.contiguous(), freqs_i.imag.contiguous()
 
+def usp_fused_rope_enabled():
+    return os.environ.get("FLASHHEAD_USP_FUSED_ROPE", "1").strip().lower() not in (
+        "0", "false", "no", "off", "")
+
+
+def can_use_fused_rope(x):
+    return bool(USE_FUSED_RMSNORM_ROPE and USE_LOSSY_ACCEL
+                and FUSED_RMSNORM_ROPE_AVAILABLE and x.is_cuda
+                and x.shape[0] == 1 and x.dtype == torch.bfloat16)
+
+
+DEFAULT_USP_COMM_OPT = "off"
+_VALID_USP_COMM_OPT = ("off", "packed")
+
+
+def usp_comm_opt_mode():
+    mode = os.environ.get("FLASHHEAD_USP_COMM_OPT", DEFAULT_USP_COMM_OPT).strip().lower()
+    if not mode:
+        mode = DEFAULT_USP_COMM_OPT
+    if mode not in _VALID_USP_COMM_OPT:
+        raise RuntimeError("unknown FLASHHEAD_USP_COMM_OPT=%r (allowed %s)"
+                           % (mode, _VALID_USP_COMM_OPT))
+    return mode
+
+
+def rope_cos_sin_usp(freqs, grid_sizes, s_per_rank, sp_size, sp_rank):
+    """Real fp64 RoPE table for one USP rank slice.
+
+    Matches rope_apply(..., use_usp=True) including pad_freqs (1+0j padding ->
+    cos=1.0, sin=0.0) and chunking along the sequence dimension.
+    """
+    c = freqs.size(1)
+    freq_chunks = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    f, h, w = (int(v) for v in grid_sizes)
+    seq_len = f * h * w
+    freqs_i = torch.cat([
+        freq_chunks[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+        freq_chunks[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+        freq_chunks[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+    ], dim=-1).reshape(seq_len, 1, -1)
+    s_per_rank = int(s_per_rank)
+    sp_size = int(sp_size)
+    sp_rank = int(sp_rank)
+    target_len = s_per_rank * sp_size
+    if target_len > seq_len:
+        padding = torch.ones((target_len - seq_len, 1, freqs_i.shape[-1]),
+                             dtype=freqs_i.dtype, device=freqs_i.device)
+        freqs_i = torch.cat([freqs_i, padding], dim=0)
+    start = sp_rank * s_per_rank
+    freqs_i = freqs_i[start:start + s_per_rank]
+    return freqs_i.real.contiguous(), freqs_i.imag.contiguous()
+
+
+def sage_attn_nhd(q, k, v):
+    """Attention callable shared by single and USP packed paths (NHD layout)."""
+    if SAGE_ATTN_AVAILABLE:
+        return sageattn(q, k, v, tensor_layout="NHD", is_causal=False)
+    q_ = q.permute(0, 2, 1, 3)
+    k_ = k.permute(0, 2, 1, 3)
+    v_ = v.permute(0, 2, 1, 3)
+    out = F.scaled_dot_product_attention(q_, k_, v_)
+    return out.permute(0, 2, 1, 3)
+
+
+def _packed_ulysses_group(sp_size):
+    if not dist.is_initialized() or int(sp_size) <= 1:
+        return None
+    try:
+        from yunchang.globals import PROCESS_GROUP
+    except Exception:
+        return None
+    pg = getattr(PROCESS_GROUP, "ULYSSES_PG", None)
+    if pg is None:
+        return None
+    try:
+        if dist.get_world_size(pg) != int(sp_size):
+            return None
+    except Exception:
+        return None
+    return pg
+
+
+def usp_packed_attention(q, k, v, group):
+    """Ulysses Q/K/V packed all-to-all (ring_degree == 1).
+
+    q/k/v: [B, S_local, H, D] -> full-sequence half-heads attention ->
+    [B, S_local, H, D].  Replaces three QKV all_to_all + one Out all_to_all
+    by one packed QKV all_to_all + one Out all_to_all.
+    """
+    b, s_local, h, d = q.shape
+    sp_size = dist.get_world_size(group)
+    if sp_size <= 1:
+        return sage_attn_nhd(q, k, v)
+    h_local = h // sp_size
+    assert h_local * sp_size == h, (h, sp_size)
+    qkv = torch.stack((q, k, v), dim=0).contiguous()
+    send = qkv.reshape(3, b, s_local, sp_size, h_local, d) \
+              .permute(3, 0, 1, 2, 4, 5).contiguous()
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=group)
+    unpacked = recv.permute(1, 2, 0, 3, 4, 5).contiguous()
+    q_sp = unpacked[0].reshape(b, sp_size * s_local, h_local, d)
+    k_sp = unpacked[1].reshape(b, sp_size * s_local, h_local, d)
+    v_sp = unpacked[2].reshape(b, sp_size * s_local, h_local, d)
+    out_sp = sage_attn_nhd(q_sp, k_sp, v_sp)
+    out_send = out_sp.reshape(b, sp_size, s_local, h_local, d) \
+                      .permute(1, 0, 2, 3, 4).contiguous()
+    out_recv = torch.empty_like(out_send)
+    dist.all_to_all_single(out_recv, out_send, group=group)
+    return out_recv.permute(1, 2, 0, 3, 4).contiguous() \
+                   .reshape(b, s_local, sp_size * h_local, d)
+
+
+def usp_attention_forward(q, k, v, attn, sp_size):
+    if usp_comm_opt_mode() == "packed":
+        group = _packed_ulysses_group(sp_size)
+        if group is not None:
+            return usp_packed_attention(q, k, v, group)
+    return attn(None, query=q, key=k, value=v)
+
+
 def rope_apply(x, freqs, grid_sizes, use_usp=False, sp_size=1, sp_rank=0, rope=None):
     """
     x:          [B, L, N, C].
@@ -202,6 +323,18 @@ class SelfAttention(nn.Module):
         self.use_usp = _usp_enabled()
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
+        # Keep the wrapper out of nn.Module registration (stateless, no state_dict change).
+        self.__dict__["_usp_attn"] = None
+
+    def _get_usp_attn(self):
+        attn = self.__dict__.get("_usp_attn")
+        if attn is None:
+            from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+            from yunchang.kernels import AttnType
+            attn_type = AttnType.SAGE_AUTO if SAGE_ATTN_AVAILABLE else AttnType.FA
+            attn = xFuserLongContextAttention(attn_type=attn_type)
+            self.__dict__["_usp_attn"] = attn
+        return attn
 
     def forward(self, x, freqs, grid_sizes, rope=None):
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
@@ -209,25 +342,25 @@ class SelfAttention(nn.Module):
             # fused path: RMSNorm + RoPE in one Triton kernel, rope[2:] = fp32 cos/sin [L, head_dim // 2]
             q = rmsnorm_rope(self.q(x)[0], self.norm_q.weight, rope[2], rope[3], self.norm_q.eps)[None]
             k = rmsnorm_rope(self.k(x)[0], self.norm_k.weight, rope[2], rope[3], self.norm_k.eps)[None]
-            x = flash_attention(q=q, k=k, v=self.v(x), num_heads=self.num_heads)
+            v = self.v(x)
+            if self.use_usp:
+                q = q.view(b, s, n, d)
+                k = k.view(b, s, n, d)
+                v = v.view(b, s, n, d)
+                x = usp_attention_forward(
+                    q, k, v, self._get_usp_attn(), self.sp_size).flatten(2)
+                return self.o(x)
+            x = flash_attention(q=q, k=k, v=v, num_heads=self.num_heads)
             return self.o(x)
         q = self.norm_q(self.q(x)).view(b, s, n, d)
         k = self.norm_k(self.k(x)).view(b, s, n, d)
         v = self.v(x)
 
         if self.use_usp:
-            from yunchang.kernels import AttnType
-            if SAGE_ATTN_AVAILABLE:
-                attn_type = AttnType.SAGE_AUTO
-            else:
-                attn_type = AttnType.FA
-
-            x = xFuserLongContextAttention(attn_type=attn_type)(
-                None,
-                query=rope_apply(q, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank),
-                key=rope_apply(k, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank),
-                value=v.view(b, s, n, d),
-            ).flatten(2)
+            q = rope_apply(q, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank)
+            k = rope_apply(k, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank)
+            x = usp_attention_forward(
+                q, k, v.view(b, s, n, d), self._get_usp_attn(), self.sp_size).flatten(2)
         else:
             x = flash_attention(
                 q=rope_apply(q, freqs, grid_sizes, rope=rope).flatten(2),
@@ -431,7 +564,24 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
         self.use_usp = _usp_enabled()
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
-        
+
+    def get_usp_rope(self, grid_sizes, s_per_rank):
+        cache = getattr(self, "_usp_rope_cache", None)
+        if cache is None:
+            cache = {}
+            self._usp_rope_cache = cache
+        key = (tuple(int(v) for v in grid_sizes), int(s_per_rank),
+               int(self.sp_size), int(self.sp_rank))
+        rope = cache.get(key)
+        if rope is None:
+            cos64, sin64 = rope_cos_sin_usp(self.freqs, grid_sizes, s_per_rank,
+                                            self.sp_size, self.sp_rank)
+            cos32 = cos64.view(cos64.shape[0], -1).float().contiguous()
+            sin32 = sin64.view(sin64.shape[0], -1).float().contiguous()
+            rope = (cos64, sin64, cos32, sin32)
+            cache[key] = rope
+        return rope
+
     def patchify(self, x: torch.Tensor):
         x = self.patch_embedding(x)
         grid_size = x.shape[2:]
@@ -513,13 +663,16 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
 
         if self.use_usp:
             x = torch.chunk(x, self.sp_size, dim=1)[self.sp_rank]
-
-        # RoPE cos/sin table: built once per forward and shared by all blocks (the multi-GPU path builds its own)
-        rope = None if self.use_usp else rope_cos_sin(self.freqs, grid_sizes)
-        if (rope is not None and USE_FUSED_RMSNORM_ROPE and USE_LOSSY_ACCEL
-                and FUSED_RMSNORM_ROPE_AVAILABLE and x.is_cuda
-                and x.shape[0] == 1 and x.dtype == torch.bfloat16):
-            rope = rope + tuple(t.view(t.shape[0], -1).float() for t in rope)   # + fp32 cos/sin for the fused kernel
+            rope = None
+            if usp_fused_rope_enabled() and can_use_fused_rope(x):
+                rope = self.get_usp_rope(grid_sizes, x.shape[1])
+        else:
+            # RoPE cos/sin table: built once per forward and shared by all blocks
+            rope = rope_cos_sin(self.freqs, grid_sizes)
+            if (rope is not None and USE_FUSED_RMSNORM_ROPE and USE_LOSSY_ACCEL
+                    and FUSED_RMSNORM_ROPE_AVAILABLE and x.is_cuda
+                    and x.shape[0] == 1 and x.dtype == torch.bfloat16):
+                rope = rope + tuple(t.view(t.shape[0], -1).float() for t in rope)   # + fp32 cos/sin for the fused kernel
         for block in self.blocks:
             x = block(x, context, t_mod, self.freqs, grid_sizes, rope)
         x = self.head(x, t)   # (bsz, 9*32*32, 64)

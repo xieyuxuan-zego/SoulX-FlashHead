@@ -19,7 +19,14 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from flash_head.src.modules.fused_rmsnorm_rope import rmsnorm_rope
-from flash_head.src.modules.flash_head_model import sinusoidal_embedding_1d, rope_cos_sin
+from flash_head.src.modules.flash_head_model import (
+    can_use_fused_rope,
+    rope_cos_sin,
+    rope_cos_sin_usp,
+    sinusoidal_embedding_1d,
+    usp_attention_forward,
+    usp_fused_rope_enabled,
+)
 from flash_head.configs.inference_config import AUDIO_SDPA, USE_LOSSY_ACCEL
 
 try:
@@ -47,6 +54,8 @@ def _sage_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tenso
 # ---------------------------------------------------------------------------
 
 PARAM_COUNT = 27
+DUAL_PRE_COUNT = 9
+DUAL_POST_COUNT = 18
 
 
 def extract_block_params(block) -> Tuple[torch.Tensor, ...]:
@@ -139,6 +148,88 @@ def functional_dit_block(
     return x
 
 
+def extract_dual_params(block):
+    if getattr(block.cross_attn, "has_image_input", False):
+        raise RuntimeError("dit_opt does not support has_image_input=True")
+    sa = block.self_attn
+    ca = block.cross_attn
+    ffn0, ffn2 = block.ffn[0], block.ffn[2]
+    pre = (
+        sa.q.weight, sa.q.bias,
+        sa.k.weight, sa.k.bias,
+        sa.v.weight, sa.v.bias,
+        sa.norm_q.weight, sa.norm_k.weight,
+        block.modulation,
+    )
+    post = (
+        sa.o.weight, sa.o.bias,
+        ca.q.weight, ca.q.bias,
+        ca.k.weight, ca.k.bias,
+        ca.v.weight, ca.v.bias,
+        ca.o.weight, ca.o.bias,
+        ca.norm_q.weight, ca.norm_k.weight,
+        block.norm3.weight, block.norm3.bias,
+        ffn0.weight, ffn0.bias,
+        ffn2.weight, ffn2.bias,
+    )
+    if len(pre) != DUAL_PRE_COUNT or len(post) != DUAL_POST_COUNT:
+        raise RuntimeError("unexpected dual parameter counts %d + %d"
+                           % (len(pre), len(post)))
+    return pre, post
+
+
+def functional_dit_pre_attn(x, t_mod, cos32, sin32, pre_params, num_heads, eps):
+    """Dual-GPU two-part compiled block: modulation + LayerNorm + QKV + fused RoPE."""
+    qw, qb, kw, kb, vw, vb, nqw, nkw, modulation = pre_params
+    t_mod_ = t_mod.to(dtype=x.dtype)
+    e = (modulation.to(dtype=t_mod_.dtype) + t_mod_).chunk(6, dim=1)
+    x_n1 = F.layer_norm(x, (x.shape[-1],), None, None, eps) * (1 + e[1]) + e[0]
+    q = rmsnorm_rope(F.linear(x_n1, qw, qb)[0], nqw, cos32, sin32, eps)[None]
+    k = rmsnorm_rope(F.linear(x_n1, kw, kb)[0], nkw, cos32, sin32, eps)[None]
+    v = F.linear(x_n1, vw, vb)
+    q = rearrange(q, "b s (n d) -> b s n d", n=num_heads)
+    k = rearrange(k, "b s (n d) -> b s n d", n=num_heads)
+    v = rearrange(v, "b s (n d) -> b s n d", n=num_heads)
+    return q, k, v, e[2], e[3], e[4], e[5]
+
+
+def functional_dit_post_attn(x, attn_out, context_rank, e2, e3, e4, e5,
+                             post_params, num_heads, eps):
+    """Dual-GPU two-part compiled block: Self-Attn out + Cross-Attn + FFN."""
+    (ow, ob, cqw, cqb, ckw, ckb, cvw, cvb, cow, cob,
+     cnqw, cnkw, n3w, n3b, f0w, f0b, f2w, f2b) = post_params
+    attn_out = rearrange(attn_out, "b s n d -> b s (n d)", n=num_heads)
+    y = F.linear(attn_out, ow, ob)
+    x = x + y * e2
+
+    x_1 = rearrange(F.layer_norm(x, (x.shape[-1],), n3w, n3b, eps),
+                    "b (f l) c -> (b f) l c", f=context_rank.shape[0])
+    cq = F.linear(x_1, cqw, cqb)
+    cq_f = cq.float()
+    cq = (cq_f * torch.rsqrt(cq_f.pow(2).mean(dim=-1, keepdim=True) + eps)).to(cq.dtype) * cnqw
+    ck = F.linear(context_rank, ckw, ckb)
+    ck_f = ck.float()
+    ck = (ck_f * torch.rsqrt(ck_f.pow(2).mean(dim=-1, keepdim=True) + eps)).to(ck.dtype) * cnkw
+    cv = F.linear(context_rank, cvw, cvb)
+    cq_a = rearrange(cq, "b s (n d) -> b s n d", n=num_heads)
+    ck_a = rearrange(ck, "b s (n d) -> b s n d", n=num_heads)
+    cv_a = rearrange(cv, "b s (n d) -> b s n d", n=num_heads)
+    if AUDIO_SDPA:
+        cattn = F.scaled_dot_product_attention(
+            cq_a.transpose(1, 2), ck_a.transpose(1, 2), cv_a.transpose(1, 2)
+        ).transpose(1, 2)
+    else:
+        cattn = _sage_attn(cq_a, ck_a, cv_a)
+    cattn = rearrange(cattn, "b s n d -> b s (n d)", n=num_heads)
+    cout = F.linear(cattn, cow, cob).flatten(0, 1).unsqueeze(0)
+    x = x + cout
+
+    y = F.layer_norm(x, (x.shape[-1],), None, None, eps) * (1 + e4) + e3
+    y = F.linear(F.gelu(F.linear(y, f0w, f0b), approximate="tanh"), f2w, f2b)
+    x = x + y * e5
+    return x
+
+
 def _read_dynamo_frames():
     try:
         from torch._dynamo.utils import counters
@@ -211,6 +302,64 @@ class CompiledBlockStack:
         return out
 
 
+class CompiledDualBlockStack:
+    """Shared pair of compiled pre/post-attention functions for USP dual GPU."""
+
+    def __init__(self, model, compile_mode="default", fullgraph=True,
+                 dynamic=False, use_cuda_graphs=False):
+        self.model = model
+        self.num_heads = int(model.config.num_heads)
+        self.eps = float(getattr(model.config, "eps", 1e-6))
+        self.pre_params = []
+        self.post_params = []
+        for b in model.blocks:
+            pre, post = extract_dual_params(b)
+            self.pre_params.append(list(pre))
+            self.post_params.append(list(post))
+        self.compile_threads = int(os.environ.get("FLASHHEAD_DIT_COMPILE_THREADS", "1"))
+        import torch._inductor.config as inductor_config
+        inductor_config.compile_threads = self.compile_threads
+
+        def _compile(fn):
+            if compile_mode in ("", "default"):
+                return torch.compile(fn, fullgraph=fullgraph, dynamic=dynamic,
+                                     options={"triton.cudagraphs": bool(use_cuda_graphs)})
+            return torch.compile(fn, mode=compile_mode, fullgraph=fullgraph,
+                                 dynamic=dynamic,
+                                 options={"triton.cudagraphs": bool(use_cuda_graphs)})
+
+        self.pre_fn = _compile(functional_dit_pre_attn)
+        self.post_fn = _compile(functional_dit_post_attn)
+        self.compile_mode = compile_mode
+        self.fullgraph = fullgraph
+        self.dynamic = dynamic
+        self.compile_seconds = 0.0
+        self.compile_calls = 0
+        self._compiled = False
+        self._compile_t0 = 0.0
+        self.dynamo_frames_before = _read_dynamo_frames()
+        self.dynamo_frames_after = None
+
+    def run(self, model, x, context_rank, t_mod, cos32, sin32, attn_fn):
+        if not self._compiled:
+            import time
+            self._compile_t0 = time.monotonic()
+        out = x
+        for pre, post in zip(self.pre_params, self.post_params):
+            q, k, v, e2, e3, e4, e5 = self.pre_fn(
+                out, t_mod, cos32, sin32, pre, self.num_heads, self.eps)
+            attn_out = attn_fn(q, k, v)
+            out = self.post_fn(out, attn_out, context_rank, e2, e3, e4, e5,
+                               post, self.num_heads, self.eps)
+        if not self._compiled:
+            import time
+            self.compile_seconds = time.monotonic() - self._compile_t0
+            self.compile_calls += 1
+            self._compiled = True
+            self.dynamo_frames_after = _read_dynamo_frames()
+        return out
+
+
 class DitOptimizer:
     def __init__(self, model, mode: str, compile_mode: str = "default",
                  fullgraph: bool = True, dynamic: bool = False):
@@ -219,20 +368,65 @@ class DitOptimizer:
         self.compile_mode = compile_mode
         self.fullgraph = fullgraph
         self.dynamic = dynamic
+        self.is_usp = bool(getattr(model, "use_usp", False))
         self.block_stack: Optional[CompiledBlockStack] = None
+        self.dual_block_stack: Optional[CompiledDualBlockStack] = None
         self.functional_params = [list(extract_block_params(b)) for b in model.blocks]
         self.num_heads = int(model.config.num_heads)
         self.eps = float(getattr(model.config, "eps", 1e-6))
+        self._usp_attn = None
         if mode in ("compile_blocks", "compile_blocks_graph"):
-            self.block_stack = CompiledBlockStack(
-                model, compile_mode=compile_mode, fullgraph=fullgraph,
-                dynamic=dynamic, use_cuda_graphs=False)
+            if self.is_usp:
+                if mode != "compile_blocks":
+                    raise RuntimeError("dual USP only supports FLASHHEAD_DIT_MODE=compile_blocks")
+                self.dual_block_stack = CompiledDualBlockStack(
+                    model, compile_mode=compile_mode, fullgraph=fullgraph,
+                    dynamic=dynamic, use_cuda_graphs=False)
+            else:
+                self.block_stack = CompiledBlockStack(
+                    model, compile_mode=compile_mode, fullgraph=fullgraph,
+                    dynamic=dynamic, use_cuda_graphs=False)
         self.graph = None
         self.graph_meta = {}
         self.forward_calls = 0
         self.graph_replays = 0
         self.rope_cache = {}
         self.last_forward_timing = {}
+
+    def _get_usp_attn(self):
+        if self._usp_attn is None:
+            from flash_head.src.modules.flash_head_model import SAGE_ATTN_AVAILABLE
+            from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+            from yunchang.kernels import AttnType
+            attn_type = AttnType.SAGE_AUTO if SAGE_ATTN_AVAILABLE else AttnType.FA
+            self._usp_attn = xFuserLongContextAttention(attn_type=attn_type)
+        return self._usp_attn
+
+    def _forward_usp_impl(self, model, x, t, t_mod, context, grid_sizes, use_compiled):
+        x = torch.chunk(x, model.sp_size, dim=1)[model.sp_rank]
+        fused_rope = usp_fused_rope_enabled() and can_use_fused_rope(x)
+        rope = model.get_usp_rope(grid_sizes, x.shape[1]) if fused_rope else None
+        if use_compiled and self.dual_block_stack is not None and rope is not None:
+            context_1 = context.squeeze(0)
+            context_1 = context_1.unsqueeze(1).repeat(
+                1, model.sp_size, 1, 1).flatten(0, 1)
+            context_rank = torch.chunk(context_1, model.sp_size, dim=0)[model.sp_rank]
+            cos32, sin32 = rope[2], rope[3]
+            attn = self._get_usp_attn()
+
+            def attn_fn(q, k, v):
+                return usp_attention_forward(q, k, v, attn, model.sp_size)
+
+            x = self.dual_block_stack.run(
+                model, x, context_rank, t_mod, cos32, sin32, attn_fn)
+        else:
+            for block in model.blocks:
+                x = block(x, context, t_mod, model.freqs, grid_sizes, rope)
+        x = model.head(x, t)
+        from xfuser.core.distributed import get_sp_group
+        x = get_sp_group().all_gather(x, dim=1)
+        x = model.unpatchify(x, grid_sizes)
+        return x
 
     # -- pure forward (same math as WanModelAudioProject.forward) -----------
     def _forward_impl(self, model, x, timestep, context, y, use_compiled: bool):
@@ -263,7 +457,8 @@ class DitOptimizer:
         context = model.audio_proj(first_frame_audio, latter_frames_audio_processed).to(x.dtype)
 
         if model.use_usp:
-            raise RuntimeError("dit_opt is single-GPU only")
+            return self._forward_usp_impl(model, x, t, t_mod, context, grid_sizes,
+                                          use_compiled)
 
         # rope table: cache the two fp64 tensors by grid, convert fp32 for fused kernel
         grid_key = tuple(int(v) for v in grid_sizes)
@@ -349,7 +544,8 @@ class DitOptimizer:
             self.graph.replay()
             self.graph_replays += 1
             return self.static_out
-        use_compiled = self.block_stack is not None
+        use_compiled = (self.block_stack is not None or
+                        self.dual_block_stack is not None)
         return self._forward_impl(model, x, timestep, context, y, use_compiled)
 
     def summary(self):
@@ -360,7 +556,8 @@ class DitOptimizer:
             "compile_mode": self.compile_mode,
             "fullgraph": self.fullgraph,
             "dynamic": self.dynamic,
-            "compiled_block_shared": self.block_stack is not None,
+            "compiled_block_shared": (self.block_stack is not None or
+                                      self.dual_block_stack is not None),
             "rope_cache_keys": len(self.rope_cache),
             "graph": self.graph_meta,
         }
@@ -370,6 +567,16 @@ class DitOptimizer:
                 "compile_seconds_first_forward": b.compile_seconds,
                 "compile_calls": b.compile_calls,
                 "blocks_reusing_one_function": len(b.block_params),
+                "inductor_compile_threads": b.compile_threads,
+                "dynamo_frames_before": b.dynamo_frames_before,
+                "dynamo_frames_after": b.dynamo_frames_after,
+            }
+        if self.dual_block_stack is not None:
+            b = self.dual_block_stack
+            d["dual_block_compile"] = {
+                "compile_seconds_first_forward": b.compile_seconds,
+                "compile_calls": b.compile_calls,
+                "blocks_reusing_one_pair": len(b.pre_params),
                 "inductor_compile_threads": b.compile_threads,
                 "dynamo_frames_before": b.dynamo_frames_before,
                 "dynamo_frames_after": b.dynamo_frames_after,
@@ -399,5 +606,6 @@ def maybe_enable_dit_optimizer(model):
         "mode": mode, "compile_mode": compile_mode,
         "fullgraph": fullgraph, "dynamic": dynamic,
         "blocks": len(model.blocks),
+        "use_usp": bool(getattr(model, "use_usp", False)),
     }, flush=True)
     return opt

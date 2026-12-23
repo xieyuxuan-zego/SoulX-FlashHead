@@ -126,7 +126,7 @@ class FlashHeadPipeline:
             enable_fp8_gemm(self.model)
 
         self.dit_optimizer = None
-        if PRO_OPT and model_type == "pro" and not dist.is_initialized():
+        if PRO_OPT and model_type == "pro" and (not dist.is_initialized() or self.use_usp):
             from flash_head.src.modules.dit_opt import maybe_enable_dit_optimizer
             self.dit_optimizer = maybe_enable_dit_optimizer(self.model)
         self.dit_events = os.environ.get("FLASHHEAD_DIT_EVENTS", "0") == "1"
