@@ -209,3 +209,7 @@ If you find our work useful in your research, please consider citing:
     <img src="https://api.star-history.com/svg?repos=Soul-AILab/SoulX-FlashHead&type=Date" alt="Star History Chart" width="100%">
   </a>
 </p>
+
+## Resident Pro inference
+
+See [single and dual GPU usage](PRO_INFERENCE.md) for full-frame portrait sampling, repeated requests, and optimization settings.
