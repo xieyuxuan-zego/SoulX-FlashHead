@@ -21,8 +21,12 @@ from einops import rearrange
 from flash_head.src.modules.fused_rmsnorm_rope import rmsnorm_rope
 from flash_head.src.modules.flash_head_model import (
     can_use_fused_rope,
+    can_use_usp_sparse,
+    is_dense_self_attn,
+    read_self_attn_config,
     rope_cos_sin,
     rope_cos_sin_usp,
+    self_attn_dispatch_nhd,
     sinusoidal_embedding_1d,
     usp_attention_forward,
     usp_fused_rope_enabled,
@@ -360,6 +364,73 @@ class CompiledDualBlockStack:
         return out
 
 
+class CompiledSparseBlockStack:
+    """Two-stage compiled block stack for sol_triton self-attention (single GPU).
+
+    pre_attn (compiled) -> policy-dispatched Self-Attention outside the graph ->
+    post_attn (compiled; O proj/residual + untouched Sage audio cross-attn +
+    FFN).  Compiled once, fullgraph=True and dynamic=False.
+    """
+
+    def __init__(self, model, compile_mode="default", compile_threads=1):
+        self.model = model
+        self.num_heads = int(model.config.num_heads)
+        self.eps = float(getattr(model.config, "eps", 1e-6))
+        self.pre_params = []
+        self.post_params = []
+        for b in model.blocks:
+            pre, post = extract_dual_params(b)
+            self.pre_params.append(list(pre))
+            self.post_params.append(list(post))
+        self.compile_threads = int(compile_threads)
+        import torch._inductor.config as inductor_config
+        inductor_config.compile_threads = self.compile_threads
+        if compile_mode in ("", "default"):
+            opts = {"triton.cudagraphs": False}
+            self.pre_fn = torch.compile(
+                functional_dit_pre_attn, fullgraph=True, dynamic=False,
+                options=opts)
+            self.post_fn = torch.compile(
+                functional_dit_post_attn, fullgraph=True, dynamic=False,
+                options=opts)
+        else:
+            self.pre_fn = torch.compile(
+                functional_dit_pre_attn, mode=compile_mode, fullgraph=True,
+                dynamic=False)
+            self.post_fn = torch.compile(
+                functional_dit_post_attn, mode=compile_mode, fullgraph=True,
+                dynamic=False)
+        self.compile_mode = compile_mode
+        self.fullgraph = True
+        self.dynamic = False
+        self.compile_seconds = 0.0
+        self.compile_calls = 0
+        self._compiled = False
+        self._compile_t0 = 0.0
+        self.dynamo_frames_before = _read_dynamo_frames()
+        self.dynamo_frames_after = None
+
+    def run(self, model, x, context_flat, t_mod, cos32, sin32, attn_fn):
+        if not self._compiled:
+            import time
+            self._compile_t0 = time.monotonic()
+        out = x
+        for layer_idx, (pre, post) in enumerate(zip(self.pre_params,
+                                                    self.post_params)):
+            q, k, v, e2, e3, e4, e5 = self.pre_fn(
+                out, t_mod, cos32, sin32, pre, self.num_heads, self.eps)
+            attn_out = attn_fn(q, k, v, layer_idx)
+            out = self.post_fn(out, attn_out, context_flat, e2, e3, e4, e5,
+                               post, self.num_heads, self.eps)
+        if not self._compiled:
+            import time
+            self.compile_seconds = time.monotonic() - self._compile_t0
+            self.compile_calls += 1
+            self._compiled = True
+            self.dynamo_frames_after = _read_dynamo_frames()
+        return out
+
+
 class DitOptimizer:
     def __init__(self, model, mode: str, compile_mode: str = "default",
                  fullgraph: bool = True, dynamic: bool = False):
@@ -369,12 +440,26 @@ class DitOptimizer:
         self.fullgraph = fullgraph
         self.dynamic = dynamic
         self.is_usp = bool(getattr(model, "use_usp", False))
+        self.self_attn_cfg = read_self_attn_config()
+        self.self_attn_mode = self.self_attn_cfg.mode
+        self.sol_tau = self.self_attn_cfg.tau
+        self.sol_guard = self.self_attn_cfg.guard
         self.block_stack: Optional[CompiledBlockStack] = None
         self.dual_block_stack: Optional[CompiledDualBlockStack] = None
+        self.sparse_block_stack: Optional[CompiledSparseBlockStack] = None
         self.functional_params = [list(extract_block_params(b)) for b in model.blocks]
         self.num_heads = int(model.config.num_heads)
         self.eps = float(getattr(model.config, "eps", 1e-6))
         self._usp_attn = None
+        if self.self_attn_mode == "sol_triton" and mode in (
+                "graph", "compile_blocks_graph"):
+            raise RuntimeError(
+                "FLASHHEAD_SELF_ATTN_MODE=sol_triton does not support "
+                "FLASHHEAD_DIT_MODE=%s" % mode)
+        if self.self_attn_mode == "sol_triton" and mode == "functional_eager":
+            raise RuntimeError(
+                "FLASHHEAD_SELF_ATTN_MODE=sol_triton does not support "
+                "FLASHHEAD_DIT_MODE=functional_eager")
         if mode in ("compile_blocks", "compile_blocks_graph"):
             if self.is_usp:
                 if mode != "compile_blocks":
@@ -382,6 +467,13 @@ class DitOptimizer:
                 self.dual_block_stack = CompiledDualBlockStack(
                     model, compile_mode=compile_mode, fullgraph=fullgraph,
                     dynamic=dynamic, use_cuda_graphs=False)
+            elif self.self_attn_mode == "sol_triton":
+                if mode != "compile_blocks":
+                    raise RuntimeError("sol_triton only supports FLASHHEAD_DIT_MODE=compile_blocks")
+                self.sparse_block_stack = CompiledSparseBlockStack(
+                    model, compile_mode=compile_mode,
+                    compile_threads=int(os.environ.get(
+                        "FLASHHEAD_DIT_COMPILE_THREADS", "1")))
             else:
                 self.block_stack = CompiledBlockStack(
                     model, compile_mode=compile_mode, fullgraph=fullgraph,
@@ -392,6 +484,12 @@ class DitOptimizer:
         self.graph_replays = 0
         self.rope_cache = {}
         self.last_forward_timing = {}
+        self.dense_self_attn_calls = 0
+        self.sparse_self_attn_calls = 0
+        self.self_attn_fallback_calls = 0
+        self.dense_self_attn_calls_total = 0
+        self.sparse_self_attn_calls_total = 0
+        self.self_attn_fallback_calls_total = 0
 
     def _get_usp_attn(self):
         if self._usp_attn is None:
@@ -402,10 +500,33 @@ class DitOptimizer:
             self._usp_attn = xFuserLongContextAttention(attn_type=attn_type)
         return self._usp_attn
 
-    def _forward_usp_impl(self, model, x, t, t_mod, context, grid_sizes, use_compiled):
+    def reset_request_stats(self):
+        self.dense_self_attn_calls = 0
+        self.sparse_self_attn_calls = 0
+        self.self_attn_fallback_calls = 0
+
+    def _record_self_attn(self, used_sparse, fallback=False):
+        if used_sparse:
+            self.sparse_self_attn_calls += 1
+            self.sparse_self_attn_calls_total += 1
+        else:
+            self.dense_self_attn_calls += 1
+            self.dense_self_attn_calls_total += 1
+            if fallback:
+                self.self_attn_fallback_calls += 1
+                self.self_attn_fallback_calls_total += 1
+
+    def _record_dense_blocks(self, count):
+        self.dense_self_attn_calls += int(count)
+        self.dense_self_attn_calls_total += int(count)
+
+    def _forward_usp_impl(self, model, x, t, t_mod, context, grid_sizes,
+                          use_compiled, step_idx=None):
         x = torch.chunk(x, model.sp_size, dim=1)[model.sp_rank]
         fused_rope = usp_fused_rope_enabled() and can_use_fused_rope(x)
         rope = model.get_usp_rope(grid_sizes, x.shape[1]) if fused_rope else None
+        num_layers = len(model.blocks)
+        cfg = self.self_attn_cfg
         if use_compiled and self.dual_block_stack is not None and rope is not None:
             context_1 = context.squeeze(0)
             context_1 = context_1.unsqueeze(1).repeat(
@@ -413,15 +534,35 @@ class DitOptimizer:
             context_rank = torch.chunk(context_1, model.sp_size, dim=0)[model.sp_rank]
             cos32, sin32 = rope[2], rope[3]
             attn = self._get_usp_attn()
+            layer_state = [0]
 
             def attn_fn(q, k, v):
-                return usp_attention_forward(q, k, v, attn, model.sp_size)
+                layer_idx = layer_state[0]
+                layer_state[0] = layer_idx + 1
+                dense = is_dense_self_attn(
+                    step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+                if dense:
+                    self._record_self_attn(False)
+                    return usp_attention_forward(
+                        q, k, v, attn, model.sp_size, use_sparse=False)
+                if can_use_usp_sparse(q, k, v, model.sp_size):
+                    self._record_self_attn(True)
+                    return usp_attention_forward(
+                        q, k, v, attn, model.sp_size, use_sparse=True,
+                        sol_tau=cfg.tau)
+                self._record_self_attn(False, fallback=True)
+                return usp_attention_forward(
+                    q, k, v, attn, model.sp_size, use_sparse=False)
 
             x = self.dual_block_stack.run(
                 model, x, context_rank, t_mod, cos32, sin32, attn_fn)
         else:
-            for block in model.blocks:
-                x = block(x, context, t_mod, model.freqs, grid_sizes, rope)
+            for layer_idx, block in enumerate(model.blocks):
+                dense = is_dense_self_attn(
+                    step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+                x = block(x, context, t_mod, model.freqs, grid_sizes, rope,
+                          step_idx=step_idx)
+                self._record_self_attn(not dense)
         x = model.head(x, t)
         from xfuser.core.distributed import get_sp_group
         x = get_sp_group().all_gather(x, dim=1)
@@ -429,7 +570,8 @@ class DitOptimizer:
         return x
 
     # -- pure forward (same math as WanModelAudioProject.forward) -----------
-    def _forward_impl(self, model, x, timestep, context, y, use_compiled: bool):
+    def _forward_impl(self, model, x, timestep, context, y, use_compiled: bool,
+                      step_idx=None):
         if model.freqs.device != x.device:
             model.freqs = model.freqs.to(x.device)
 
@@ -457,8 +599,9 @@ class DitOptimizer:
         context = model.audio_proj(first_frame_audio, latter_frames_audio_processed).to(x.dtype)
 
         if model.use_usp:
-            return self._forward_usp_impl(model, x, t, t_mod, context, grid_sizes,
-                                          use_compiled)
+            return self._forward_usp_impl(model, x, t, t_mod, context,
+                                          grid_sizes, use_compiled,
+                                          step_idx=step_idx)
 
         # rope table: cache the two fp64 tensors by grid, convert fp32 for fused kernel
         grid_key = tuple(int(v) for v in grid_sizes)
@@ -471,18 +614,40 @@ class DitOptimizer:
             self.rope_cache[grid_key] = rope
         cos32, sin32 = rope[2], rope[3]
 
-        if use_compiled and self.block_stack is not None:
+        cfg = self.self_attn_cfg
+        num_layers = len(model.blocks)
+        if use_compiled and self.sparse_block_stack is not None:
+            context_flat = context.squeeze(0)
+
+            def attn_fn(q, k, v, layer_idx):
+                dense = is_dense_self_attn(
+                    step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+                out, used_sparse = self_attn_dispatch_nhd(
+                    q, k, v, cfg, step_idx, layer_idx, num_layers)
+                self._record_self_attn(
+                    used_sparse, fallback=(not dense and not used_sparse))
+                return out
+
+            x = self.sparse_block_stack.run(
+                model, x, context_flat, t_mod, cos32, sin32, attn_fn)
+        elif use_compiled and self.block_stack is not None:
             x = self.block_stack.run(model, x, context, t_mod, cos32, sin32)
+            self._record_dense_blocks(num_layers)
         elif self.mode == "functional_eager":
             for bp in self.functional_params:
                 x = functional_dit_block(x, context, t_mod, cos32, sin32, bp,
                                          self.num_heads, self.eps)
+            self._record_dense_blocks(num_layers)
         else:
             # eager reference path identical to original forward
             rope_full = rope if (x.is_cuda and x.shape[0] == 1 and x.dtype == torch.bfloat16
                                  and USE_LOSSY_ACCEL) else None
-            for block in model.blocks:
-                x = block(x, context, t_mod, model.freqs, grid_sizes, rope_full)
+            for layer_idx, block in enumerate(model.blocks):
+                dense = is_dense_self_attn(
+                    step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+                x = block(x, context, t_mod, model.freqs, grid_sizes, rope_full,
+                          step_idx=step_idx)
+                self._record_self_attn(not dense)
         x = model.head(x, t)
         x = model.unpatchify(x, grid_sizes)
         return x
@@ -511,7 +676,8 @@ class DitOptimizer:
         capture_stream.wait_stream(torch.cuda.current_stream())
         # capture on side stream
         with torch.cuda.graph(self.graph, stream=capture_stream):
-            out = self._forward_impl(model, sx, st, sc, sy, use_compiled)
+            out = self._forward_impl(model, sx, st, sc, sy, use_compiled,
+                                     step_idx=None)
         torch.cuda.current_stream().wait_stream(capture_stream)
         torch.cuda.synchronize()
         self.static_x = sx
@@ -530,7 +696,7 @@ class DitOptimizer:
             "static_out_shape": list(out.shape),
         }
 
-    def forward(self, model, x, timestep, context, y):
+    def forward(self, model, x, timestep, context, y, step_idx=None):
         self.forward_calls += 1
         mode = self.mode
         if mode in ("graph", "compile_blocks_graph"):
@@ -543,10 +709,13 @@ class DitOptimizer:
             self.static_t.copy_(timestep)
             self.graph.replay()
             self.graph_replays += 1
+            self._record_dense_blocks(len(model.blocks))
             return self.static_out
         use_compiled = (self.block_stack is not None or
-                        self.dual_block_stack is not None)
-        return self._forward_impl(model, x, timestep, context, y, use_compiled)
+                        self.dual_block_stack is not None or
+                        self.sparse_block_stack is not None)
+        return self._forward_impl(model, x, timestep, context, y, use_compiled,
+                                  step_idx=step_idx)
 
     def summary(self):
         d = {
@@ -557,10 +726,32 @@ class DitOptimizer:
             "fullgraph": self.fullgraph,
             "dynamic": self.dynamic,
             "compiled_block_shared": (self.block_stack is not None or
-                                      self.dual_block_stack is not None),
+                                      self.dual_block_stack is not None or
+                                      self.sparse_block_stack is not None),
             "rope_cache_keys": len(self.rope_cache),
             "graph": self.graph_meta,
+            "self_attn_mode": self.self_attn_mode,
+            "sol_tau": self.sol_tau,
+            "sol_guard": self.sol_guard,
+            "dense_self_attn_calls": self.dense_self_attn_calls,
+            "sparse_self_attn_calls": self.sparse_self_attn_calls,
+            "self_attn_fallback_calls": self.self_attn_fallback_calls,
+            "dense_self_attn_calls_total": self.dense_self_attn_calls_total,
+            "sparse_self_attn_calls_total": self.sparse_self_attn_calls_total,
+            "self_attn_fallback_calls_total": self.self_attn_fallback_calls_total,
         }
+        if self.sparse_block_stack is not None:
+            b = self.sparse_block_stack
+            d["sparse_block_compile"] = {
+                "compile_seconds_first_forward": b.compile_seconds,
+                "compile_calls": b.compile_calls,
+                "blocks_reusing_one_pair": len(b.pre_params),
+                "inductor_compile_threads": b.compile_threads,
+                "fullgraph": b.fullgraph,
+                "dynamic": b.dynamic,
+                "dynamo_frames_before": b.dynamo_frames_before,
+                "dynamo_frames_after": b.dynamo_frames_after,
+            }
         if self.block_stack is not None:
             b = self.block_stack
             d["block_compile"] = {
@@ -588,6 +779,7 @@ ALLOWED_MODES = ("off", "functional_eager", "compile_blocks", "graph", "compile_
 
 
 def maybe_enable_dit_optimizer(model):
+    self_attn_cfg = read_self_attn_config()
     mode = os.environ.get("FLASHHEAD_DIT_MODE", "off").strip()
     if mode in ("", "none", "baseline"):
         mode = "off"
@@ -607,5 +799,8 @@ def maybe_enable_dit_optimizer(model):
         "fullgraph": fullgraph, "dynamic": dynamic,
         "blocks": len(model.blocks),
         "use_usp": bool(getattr(model, "use_usp", False)),
+        "self_attn_mode": self_attn_cfg.mode,
+        "sol_tau": self_attn_cfg.tau,
+        "sol_guard": self_attn_cfg.guard,
     }, flush=True)
     return opt

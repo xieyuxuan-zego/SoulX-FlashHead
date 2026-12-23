@@ -8,6 +8,13 @@ from einops import rearrange
 from diffusers import ModelMixin
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from flash_head.configs.inference_config import AUDIO_SDPA, USE_LOSSY_ACCEL
+from flash_head.src.modules.sol_triton_attn import (
+    MIN_SOL_TOKENS,
+    can_use_sol_triton,
+    is_dense_self_attn,
+    read_self_attn_config,
+    sol_triton_attn,
+)
 import torch.cuda.amp as amp
 import torch.distributed as dist
 
@@ -199,6 +206,18 @@ def sage_attn_nhd(q, k, v):
     return out.permute(0, 2, 1, 3)
 
 
+def self_attn_dispatch_nhd(q, k, v, cfg, step_idx=None, layer_idx=None,
+                          num_layers=None):
+    """Dispatch NHD self-attention; returns (out, used_sparse)."""
+    if is_dense_self_attn(step_idx, layer_idx, num_layers,
+                          cfg.mode, cfg.guard):
+        return sage_attn_nhd(q, k, v), False
+    if can_use_sol_triton(q, k, v):
+        return sol_triton_attn(q, k, v, tau=cfg.tau,
+                               force_local_blocks=True), True
+    return sage_attn_nhd(q, k, v), False
+
+
 def _packed_ulysses_group(sp_size):
     if not dist.is_initialized() or int(sp_size) <= 1:
         return None
@@ -217,7 +236,17 @@ def _packed_ulysses_group(sp_size):
     return pg
 
 
-def usp_packed_attention(q, k, v, group):
+def _sol_or_sage_nhd(q, k, v, sol_tau):
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
+    if can_use_sol_triton(q, k, v):
+        return sol_triton_attn(q, k, v, tau=float(sol_tau),
+                               force_local_blocks=True)
+    return sage_attn_nhd(q, k, v)
+
+
+def usp_packed_attention(q, k, v, group, attn_fn=None):
     """Ulysses Q/K/V packed all-to-all (ring_degree == 1).
 
     q/k/v: [B, S_local, H, D] -> full-sequence half-heads attention ->
@@ -227,7 +256,9 @@ def usp_packed_attention(q, k, v, group):
     b, s_local, h, d = q.shape
     sp_size = dist.get_world_size(group)
     if sp_size <= 1:
-        return sage_attn_nhd(q, k, v)
+        if attn_fn is None:
+            return sage_attn_nhd(q, k, v)
+        return attn_fn(q, k, v)
     h_local = h // sp_size
     assert h_local * sp_size == h, (h, sp_size)
     qkv = torch.stack((q, k, v), dim=0).contiguous()
@@ -239,7 +270,8 @@ def usp_packed_attention(q, k, v, group):
     q_sp = unpacked[0].reshape(b, sp_size * s_local, h_local, d)
     k_sp = unpacked[1].reshape(b, sp_size * s_local, h_local, d)
     v_sp = unpacked[2].reshape(b, sp_size * s_local, h_local, d)
-    out_sp = sage_attn_nhd(q_sp, k_sp, v_sp)
+    out_sp = (sage_attn_nhd(q_sp, k_sp, v_sp) if attn_fn is None
+              else attn_fn(q_sp, k_sp, v_sp))
     out_send = out_sp.reshape(b, sp_size, s_local, h_local, d) \
                       .permute(1, 0, 2, 3, 4).contiguous()
     out_recv = torch.empty_like(out_send)
@@ -248,7 +280,44 @@ def usp_packed_attention(q, k, v, group):
                    .reshape(b, s_local, sp_size * h_local, d)
 
 
-def usp_attention_forward(q, k, v, attn, sp_size):
+def _usp_sparse_attention_off(q, k, v, group, sol_tau):
+    from yunchang.comm.all_to_all import SeqAllToAll4D
+    q_sp = SeqAllToAll4D.apply(group, q, 2, 1)
+    k_sp = SeqAllToAll4D.apply(group, k, 2, 1)
+    v_sp = SeqAllToAll4D.apply(group, v, 2, 1)
+    out_sp = _sol_or_sage_nhd(q_sp, k_sp, v_sp, sol_tau)
+    return SeqAllToAll4D.apply(group, out_sp, 1, 2)
+
+
+def can_use_usp_sparse(q, k, v, sp_size):
+    if int(sp_size) <= 1 or _packed_ulysses_group(sp_size) is None:
+        return False
+    if not (torch.is_tensor(q) and torch.is_tensor(k) and torch.is_tensor(v)):
+        return False
+    if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape:
+        return False
+    if q.shape[3] != 128 or q.shape[1] * int(sp_size) < MIN_SOL_TOKENS:
+        return False
+    if q.shape[2] % int(sp_size) != 0:
+        return False
+    if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
+        return False
+    if not q.is_cuda or k.device != q.device or v.device != q.device:
+        return False
+    return True
+
+
+def usp_attention_forward(q, k, v, attn, sp_size, use_sparse=False,
+                          sol_tau=1.0):
+    if use_sparse and int(sp_size) > 1:
+        group = _packed_ulysses_group(sp_size)
+        if group is not None:
+            if usp_comm_opt_mode() == "packed":
+                return usp_packed_attention(
+                    q, k, v, group,
+                    attn_fn=lambda q_, k_, v_: _sol_or_sage_nhd(
+                        q_, k_, v_, sol_tau))
+            return _usp_sparse_attention_off(q, k, v, group, sol_tau)
     if usp_comm_opt_mode() == "packed":
         group = _packed_ulysses_group(sp_size)
         if group is not None:
@@ -336,8 +405,11 @@ class SelfAttention(nn.Module):
             self.__dict__["_usp_attn"] = attn
         return attn
 
-    def forward(self, x, freqs, grid_sizes, rope=None):
+    def forward(self, x, freqs, grid_sizes, rope=None, step_idx=None,
+                layer_idx=None, num_layers=None):
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+        cfg = read_self_attn_config()
+        use_sol = cfg.mode == "sol_triton"
         if rope is not None and len(rope) == 4:
             # fused path: RMSNorm + RoPE in one Triton kernel, rope[2:] = fp32 cos/sin [L, head_dim // 2]
             q = rmsnorm_rope(self.q(x)[0], self.norm_q.weight, rope[2], rope[3], self.norm_q.eps)[None]
@@ -347,9 +419,19 @@ class SelfAttention(nn.Module):
                 q = q.view(b, s, n, d)
                 k = k.view(b, s, n, d)
                 v = v.view(b, s, n, d)
+                sparse = use_sol and not is_dense_self_attn(
+                    step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
                 x = usp_attention_forward(
-                    q, k, v, self._get_usp_attn(), self.sp_size).flatten(2)
+                    q, k, v, self._get_usp_attn(), self.sp_size,
+                    use_sparse=sparse, sol_tau=cfg.tau).flatten(2)
                 return self.o(x)
+            sparse = use_sol and not is_dense_self_attn(
+                step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+            if sparse:
+                out, _ = self_attn_dispatch_nhd(
+                    q.view(b, s, n, d), k.view(b, s, n, d),
+                    v.view(b, s, n, d), cfg, step_idx, layer_idx, num_layers)
+                return self.o(out.flatten(2))
             x = flash_attention(q=q, k=k, v=v, num_heads=self.num_heads)
             return self.o(x)
         q = self.norm_q(self.q(x)).view(b, s, n, d)
@@ -359,15 +441,28 @@ class SelfAttention(nn.Module):
         if self.use_usp:
             q = rope_apply(q, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank)
             k = rope_apply(k, freqs, grid_sizes, self.use_usp, self.sp_size, self.sp_rank)
+            sparse = use_sol and not is_dense_self_attn(
+                step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
             x = usp_attention_forward(
-                q, k, v.view(b, s, n, d), self._get_usp_attn(), self.sp_size).flatten(2)
+                q, k, v.view(b, s, n, d), self._get_usp_attn(), self.sp_size,
+                use_sparse=sparse, sol_tau=cfg.tau).flatten(2)
         else:
-            x = flash_attention(
-                q=rope_apply(q, freqs, grid_sizes, rope=rope).flatten(2),
-                k=rope_apply(k, freqs, grid_sizes, rope=rope).flatten(2),
-                v=v,
-                num_heads=self.num_heads
-            )
+            q_r = rope_apply(q, freqs, grid_sizes, rope=rope)
+            k_r = rope_apply(k, freqs, grid_sizes, rope=rope)
+            sparse = use_sol and not is_dense_self_attn(
+                step_idx, layer_idx, num_layers, cfg.mode, cfg.guard)
+            if sparse:
+                out, _ = self_attn_dispatch_nhd(
+                    q_r, k_r, v.view(b, s, n, d), cfg, step_idx,
+                    layer_idx, num_layers)
+                x = out.flatten(2)
+            else:
+                x = flash_attention(
+                    q=q_r.flatten(2),
+                    k=k_r.flatten(2),
+                    v=v,
+                    num_heads=self.num_heads
+                )
         return self.o(x)
 
 
@@ -430,11 +525,13 @@ class DiTAudioBlock(nn.Module):
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
 
-    def forward(self, x, context, t_mod, freqs, grid_sizes, rope=None):
+    def forward(self, x, context, t_mod, freqs, grid_sizes, rope=None,
+                step_idx=None):
         e = (self.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(6, dim=1)
 
         y = self.self_attn(
-            self.norm1(x) * (1 + e[1]) + e[0], freqs, grid_sizes, rope)
+            self.norm1(x) * (1 + e[1]) + e[0], freqs, grid_sizes, rope,
+            step_idx=step_idx, layer_idx=self.i, num_layers=self.num_layers)
 
         x = x + y * e[2]
 
@@ -602,11 +699,13 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
                 y: Optional[torch.Tensor] = None, #(1, 16, 9, 64, 64)
                 use_gradient_checkpointing: bool = False,
                 use_gradient_checkpointing_offload: bool = False,
+                step_idx: Optional[int] = None,
                 **kwargs,
                 ):
         _dit_opt = getattr(self, "_dit_optimizer", None)
         if _dit_opt is not None:
-            return _dit_opt.forward(self, x, timestep, context, y)
+            return _dit_opt.forward(self, x, timestep, context, y,
+                                    step_idx=step_idx)
 
         if self.freqs.device != x.device:
             self.freqs = self.freqs.to(x.device)
@@ -674,7 +773,8 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
                     and x.shape[0] == 1 and x.dtype == torch.bfloat16):
                 rope = rope + tuple(t.view(t.shape[0], -1).float() for t in rope)   # + fp32 cos/sin for the fused kernel
         for block in self.blocks:
-            x = block(x, context, t_mod, self.freqs, grid_sizes, rope)
+            x = block(x, context, t_mod, self.freqs, grid_sizes, rope,
+                      step_idx=step_idx)
         x = self.head(x, t)   # (bsz, 9*32*32, 64)
         if self.use_usp:
             x = get_sp_group().all_gather(x, dim=1)

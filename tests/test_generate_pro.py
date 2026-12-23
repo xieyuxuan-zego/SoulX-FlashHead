@@ -30,7 +30,9 @@ class ProTests(unittest.TestCase):
 
     def test_configure_env_defaults_dual_and_respects_override(self):
         keys = ["FLASHHEAD_DIT_MODE", "FLASHHEAD_DIT_EVENTS",
-                "FLASHHEAD_DIT_COMPILE_THREADS", "FLASHHEAD_LOSSY_ACCEL"]
+                "FLASHHEAD_DIT_COMPILE_THREADS", "FLASHHEAD_LOSSY_ACCEL",
+                "FLASHHEAD_SELF_ATTN_MODE", "FLASHHEAD_SOL_TAU",
+                "FLASHHEAD_SOL_GUARD"]
         saved = {k: os.environ.get(k) for k in keys}
         try:
             for k in keys:
@@ -38,11 +40,20 @@ class ProTests(unittest.TestCase):
             configure_env()
             self.assertEqual(os.environ["FLASHHEAD_DIT_MODE"], "compile_blocks")
             self.assertEqual(os.environ["FLASHHEAD_DIT_EVENTS"], "1")
+            self.assertEqual(os.environ["FLASHHEAD_SELF_ATTN_MODE"], "sol_triton")
+            self.assertEqual(os.environ["FLASHHEAD_SOL_TAU"], "1.0")
+            self.assertEqual(os.environ["FLASHHEAD_SOL_GUARD"], "step0only")
             os.environ["FLASHHEAD_DIT_MODE"] = "off"
             os.environ["FLASHHEAD_DIT_EVENTS"] = "0"
+            os.environ["FLASHHEAD_SELF_ATTN_MODE"] = "sage"
+            os.environ["FLASHHEAD_SOL_TAU"] = "1.3"
+            os.environ["FLASHHEAD_SOL_GUARD"] = "guard"
             configure_env()
             self.assertEqual(os.environ["FLASHHEAD_DIT_MODE"], "off")
             self.assertEqual(os.environ["FLASHHEAD_DIT_EVENTS"], "0")
+            self.assertEqual(os.environ["FLASHHEAD_SELF_ATTN_MODE"], "sage")
+            self.assertEqual(os.environ["FLASHHEAD_SOL_TAU"], "1.3")
+            self.assertEqual(os.environ["FLASHHEAD_SOL_GUARD"], "guard")
         finally:
             for k, v in saved.items():
                 if v is None:

@@ -47,6 +47,19 @@ The experimental --steps 2 and --steps 3 options may change lip shadows.
 - FLASHHEAD_AUDIO_SDPA=1 selects PyTorch SDPA for audio cross-attention
   while preserving the self-attention backend. Compare mouth shape and
   color on your own inputs. PyTorch chooses the available SDPA kernel.
+- Self-attention backend (single GPU and dual-GPU Ulysses) is controlled by
+  FLASHHEAD_SELF_ATTN_MODE=sol_triton|sage. generate_pro.py defaults to
+  sol_triton (pure Triton sparse self-attention, no CuTe/cuda-python or
+  external Spark-H3 dependency); direct library callers keep the backwards
+  compatible default sage unless the switch is set. FLASHHEAD_SOL_TAU
+  defaults to 1.0 (positive finite float) and FLASHHEAD_SOL_GUARD defaults
+  to step0only in generate_pro.py (also supports guard: Step 0 plus layers
+  0, N-2 and N-1 dense, and all: no dense guard). Invalid values raise
+  RuntimeError. Guarded dense calls and unsupported inputs (non-CUDA,
+  non-BF16, head_dim != 128, T < 128) fall back to SageAttention
+  automatically. FLASHHEAD_SELF_ATTN_MODE=sage restores the previous
+  SageAttention path. Audio cross-attention is never affected by these
+  switches and keeps its original SageAttention/SDPA behavior.
 - The original generate_video.py supports PACED=1 for stream pacing
   and NREQ for repeated single-GPU requests. Its original full compilation
   and FP8 switches can be disabled with FLASHHEAD_PRO_OPT=1.

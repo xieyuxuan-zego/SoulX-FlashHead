@@ -282,6 +282,7 @@ class FlashHeadPipeline:
                     timestep=self.timesteps[i],
                     context=audio_embedding,
                     y=self.ref_img_latent.unsqueeze(0),
+                    step_idx=i,
                 )[0]
 
                 if self.model_type == "pretrained":
@@ -290,6 +291,7 @@ class FlashHeadPipeline:
                         timestep=self.timesteps[i],
                         context=torch.zeros_like(audio_embedding),
                         y=self.ref_img_latent.unsqueeze(0),
+                        step_idx=i,
                     )[0]
                     flow_pred = flow_pred_drop_audio + self.audio_guide_scale * (flow_pred - flow_pred_drop_audio)
 

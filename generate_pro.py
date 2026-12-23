@@ -118,6 +118,9 @@ def generate(args, world, folder):
             raise FileExistsError(output)
         # Rebuild the reference latent, motion history and seeded generator.
         inference.get_base_data(pipeline, condition, args.seed, False)
+        optimizer = getattr(pipeline.model, "_dit_optimizer", None)
+        if optimizer is not None and hasattr(optimizer, "reset_request_stats"):
+            optimizer.reset_request_stats()
         batches = []
         torch.cuda.synchronize()
         if world == 2:
@@ -137,8 +140,21 @@ def generate(args, world, folder):
             elapsed = duration.item()
         if rank == 0:
             encode(batches, restore, count, fps, args.audio, output, folder)
-            print(json.dumps(dict(request=request, output=str(output), frames=count,
-                                  generation_seconds=elapsed, generation_fps=count / elapsed)))
+            result = dict(request=request, output=str(output), frames=count,
+                          generation_seconds=elapsed, generation_fps=count / elapsed)
+            if optimizer is not None and hasattr(optimizer, "summary"):
+                summary = optimizer.summary()
+                result.update({
+                    "self_attn_mode": summary.get("self_attn_mode"),
+                    "sol_tau": summary.get("sol_tau"),
+                    "sol_guard": summary.get("sol_guard"),
+                    "dense_self_attn_calls": summary.get("dense_self_attn_calls"),
+                    "sparse_self_attn_calls": summary.get("sparse_self_attn_calls"),
+                    "self_attn_fallback_calls": summary.get("self_attn_fallback_calls"),
+                    "forward_calls": summary.get("forward_calls"),
+                    "compiled_block_shared": summary.get("compiled_block_shared"),
+                })
+            print(json.dumps(result))
         if world == 2:
             dist.barrier()
 
@@ -151,6 +167,9 @@ def configure_env():
     os.environ.setdefault("FLASHHEAD_DIT_COMPILE_THREADS", "1")
     os.environ.setdefault("FLASHHEAD_DIT_MODE", "compile_blocks")
     os.environ.setdefault("FLASHHEAD_DIT_EVENTS", "1")
+    os.environ.setdefault("FLASHHEAD_SELF_ATTN_MODE", "sol_triton")
+    os.environ.setdefault("FLASHHEAD_SOL_TAU", "1.0")
+    os.environ.setdefault("FLASHHEAD_SOL_GUARD", "step0only")
 
 
 def main():
