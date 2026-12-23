@@ -10,6 +10,11 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from flash_head.configs.inference_config import USE_LOSSY_ACCEL
 import torch.cuda.amp as amp
 import torch.distributed as dist
+def _usp_enabled():
+    return (dist.is_initialized()
+            and os.environ.get("FLASHHEAD_USE_USP", "1").lower() not in ("0", "false", "no"))
+
+
 if int(os.getenv("WORLD_SIZE", "1")) > 1:
     from xfuser.core.distributed import (
         get_sequence_parallel_rank,
@@ -192,7 +197,7 @@ class SelfAttention(nn.Module):
         self.norm_q = RMSNorm(dim, eps=eps)
         self.norm_k = RMSNorm(dim, eps=eps)
 
-        self.use_usp = dist.is_initialized()
+        self.use_usp = _usp_enabled()
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
 
@@ -286,7 +291,7 @@ class DiTAudioBlock(nn.Module):
             approximate='tanh'), nn.Linear(ffn_dim, dim))
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
 
-        self.use_usp = dist.is_initialized()
+        self.use_usp = _usp_enabled()
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
 
@@ -421,7 +426,7 @@ class WanModelAudioProject(ModelMixin, ConfigMixin):
                     norm_output_audio=norm_output_audio,
                 )
 
-        self.use_usp = dist.is_initialized()
+        self.use_usp = _usp_enabled()
         self.sp_size = get_sequence_parallel_world_size() if self.use_usp else 1
         self.sp_rank = get_sequence_parallel_rank() if self.use_usp else 0
         

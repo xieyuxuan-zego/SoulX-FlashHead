@@ -106,7 +106,8 @@ class FlashHeadPipeline:
                 vae_path=vae_path,
                 dtype=self.param_dtype,
                 device=self.device,
-                parallel=(USE_PARALLEL_VAE and self.use_usp),
+                parallel=(USE_PARALLEL_VAE and dist.is_initialized()
+                          and os.getenv("FLASHHEAD_PARALLEL_VAE", "1").lower() not in ("0", "false", "no")),
                 use_fp16_accum=(USE_FP16_VAE_ACCUM and USE_LOSSY_ACCEL),
             )
 

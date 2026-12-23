@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+import os
 import yaml
 import torch
 import copy
@@ -16,12 +17,18 @@ def get_pipeline(world_size, ckpt_dir, model_type, wav2vec_dir):
     device = get_device(ulysses_degree, ring_degree)
     logger.info(f"ulysses_degree: {ulysses_degree}, ring_degree: {ring_degree}, device: {device}")
 
+    use_usp_env = os.environ.get("FLASHHEAD_USE_USP", "1").lower() not in ("0", "false", "no")
+    use_usp = bool(world_size > 1 and use_usp_env)
+    logger.info(
+        f"distributed flags world_size={world_size} use_usp={use_usp} "
+        f"use_parallel_vae={os.environ.get('FLASHHEAD_PARALLEL_VAE', '1')}"
+    )
     pipeline = FlashHeadPipeline(
         checkpoint_dir=ckpt_dir,
         model_type=model_type,
         wav2vec_dir=wav2vec_dir,
         device=device,
-        use_usp=(world_size > 1),
+        use_usp=use_usp,
     )
 
     # compute motion_frames_num
