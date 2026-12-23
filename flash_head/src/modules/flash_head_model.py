@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -9,12 +10,13 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from flash_head.configs.inference_config import USE_LOSSY_ACCEL
 import torch.cuda.amp as amp
 import torch.distributed as dist
-from xfuser.core.distributed import (
-    get_sequence_parallel_rank,
-    get_sequence_parallel_world_size,
-    get_sp_group,
-)
-from xfuser.core.long_ctx_attention import xFuserLongContextAttention
+if int(os.getenv("WORLD_SIZE", "1")) > 1:
+    from xfuser.core.distributed import (
+        get_sequence_parallel_rank,
+        get_sequence_parallel_world_size,
+        get_sp_group,
+    )
+    from xfuser.core.long_ctx_attention import xFuserLongContextAttention
 try:
     import flash_attn_interface
     FLASH_ATTN_3_AVAILABLE = True

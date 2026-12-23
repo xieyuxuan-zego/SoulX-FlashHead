@@ -17,10 +17,11 @@ from flash_head.utils.utils import match_and_blend_colors_torch, resize_and_cent
 from flash_head.utils.facecrop import process_image
 
 # use FP8 GEMM to speedup inference
-USE_FP8_GEMM = True
+PRO_OPT = os.getenv("FLASHHEAD_PRO_OPT", "0") == "1"
+USE_FP8_GEMM = not PRO_OPT
 # compile models to speedup inference
-COMPILE_MODEL = True
-COMPILE_VAE = True
+COMPILE_MODEL = not PRO_OPT
+COMPILE_VAE = not PRO_OPT
 # use parallel vae to speedup decode/encode, only support WanVAE
 USE_PARALLEL_VAE = True
 # use FP16 accumulation in VAE decoder convolutions; keep tensor I/O dtype

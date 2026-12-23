@@ -103,11 +103,13 @@ def save_video(frames_list, video_path, audio_path, fps):
     os.remove(temp_video_path)
 
 
-def generate(args):
+def generate(args, pipeline=None):
+    t0 = time.monotonic()
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
 
-    pipeline = get_pipeline(world_size=world_size, ckpt_dir=args.ckpt_dir, wav2vec_dir=args.wav2vec_dir, model_type=args.model_type)
+    if pipeline is None:
+        pipeline = get_pipeline(world_size=world_size, ckpt_dir=args.ckpt_dir, wav2vec_dir=args.wav2vec_dir, model_type=args.model_type)
     get_base_data(pipeline, cond_image_path_or_dir=args.cond_image_dir if args.cond_image_dir is not None else args.cond_image, base_seed=args.base_seed, use_face_crop=args.use_face_crop)
     infer_params = get_infer_params()
 
@@ -174,7 +176,11 @@ def generate(args):
         # for Pro model: 28, 28, 28, 28, ...; For Lite model: 24, 24, 24, 24, ...
         human_speech_array_slices = human_speech_array_all.reshape(-1, human_speech_array_slice_len)
 
+        play_start = time.monotonic()
         for chunk_idx, human_speech_array in enumerate(human_speech_array_slices):
+            if os.getenv("PACED") == "1":
+                deadline = play_start + (chunk_idx + 1) * slice_len / tgt_fps
+                time.sleep(max(0, deadline - time.monotonic()))
             torch.cuda.synchronize()
             start_time = time.time()
 
@@ -193,6 +199,8 @@ def generate(args):
                 logger.info(f"Generate video chunk-{chunk_idx} done, cost time: {(end_time - start_time):.3f}s")
 
             generated_list.append(video.cpu())
+            if os.getenv("PACED") == "1":
+                print("READY", chunk_idx, time.monotonic() - t0, time.monotonic() - play_start, len(video))
 
 
     if rank == 0:
@@ -220,4 +228,19 @@ def generate(args):
 
 if __name__ == "__main__":
     args = _parse_args()
-    generate(args)
+    requests = int(os.getenv("NREQ", "1"))
+    if requests < 1 or (requests > 1 and int(os.getenv("WORLD_SIZE", "1")) > 1):
+        raise ValueError("NREQ must be positive and repeated requests require one GPU")
+    if requests == 1:
+        generate(args)
+    else:
+        stem, suffix = os.path.splitext(args.save_file)
+        pipeline = get_pipeline(1, args.ckpt_dir, args.model_type, args.wav2vec_dir)
+        for index in range(requests):
+            if index:
+                args.save_file = f"{stem}{index}{suffix}"
+            start = time.monotonic()
+            generate(args, pipeline)
+            torch.cuda.synchronize()
+            print("REQUEST", index, time.monotonic() - start,
+                  torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
