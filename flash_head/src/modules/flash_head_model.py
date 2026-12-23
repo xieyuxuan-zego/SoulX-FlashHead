@@ -10,6 +10,8 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from flash_head.configs.inference_config import AUDIO_SDPA, USE_LOSSY_ACCEL
 import torch.cuda.amp as amp
 import torch.distributed as dist
+
+
 def _usp_enabled():
     return (dist.is_initialized()
             and os.environ.get("FLASHHEAD_USE_USP", "1").lower() not in ("0", "false", "no"))

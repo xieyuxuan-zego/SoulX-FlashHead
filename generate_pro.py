@@ -78,7 +78,7 @@ def encode(chunks, restore, frame_count, fps, audio, output, folder):
     remaining = frame_count
     with imageio.get_writer(str(tmp), fps=fps, codec="h264", ffmpeg_params=["-bf", "0"]) as writer:
         for chunk in chunks:
-            for rgb in chunk[:remaining]:
+            for rgb in chunk[:remaining].numpy().astype(np.uint8):
                 if restore is not None:
                     rgb = cv2.remap(rgb, *restore, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
                 writer.append_data(rgb)
@@ -108,6 +108,8 @@ def generate(args, world, folder):
     end = config["cached_audio_duration"] * fps
     audio, _ = librosa.load(str(args.audio), sr=rate, mono=True)
     count = (len(audio) * fps + rate - 1) // rate
+    if not count:
+        raise ValueError("Audio is empty")
     for request in range(args.requests):
         output = args.output
         if request:
@@ -124,8 +126,9 @@ def generate(args, world, folder):
         for window in audio_windows(audio, step, config["cached_audio_duration"] * rate):
             embedding = inference.get_audio_embedding(pipeline, window, end - config["frame_num"], end)
             frames = inference.run_pipeline(pipeline, embedding)[history:].cpu()
+            pipeline.finalize_stage_timing()
             if rank == 0:
-                batches.append(frames.numpy().astype(np.uint8))
+                batches.append(frames)
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
         if world == 2:
